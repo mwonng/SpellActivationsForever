@@ -65,8 +65,12 @@ class Base(unittest.TestCase):
         for call in self.stub.alertCalls.values():
             self.assertTrue(call[4], "ActionButtonSpellAlertManager was called from addon code")
 
-    def cooldown(self, name, start, duration, active=None, on_gcd=None):
-        self.stub.cooldowns[name] = self.lua.table(start, duration, active, on_gcd)
+    def set_cooldown(self, name, start, duration, active=None, on_gcd=None, zero=None):
+        # zero: what the GCD-filtered duration object's IsZero() answers (None: derived from the numbers)
+        self.stub.cooldowns[name] = self.lua.table(start, duration, active, on_gcd, zero)
+
+    def cooldown(self, name, start, duration, active=None, on_gcd=None, zero=None):
+        self.set_cooldown(name, start, duration, active, on_gcd, zero)
         self.stub.Fire("SPELL_UPDATE_COOLDOWN")
 
     def state(self, key):
@@ -338,6 +342,114 @@ class CooldownManager(Base):
         self.usable("Overpower", True)
         self.assertTrue(self.lit(item))
 
+    def game_alert_shown(self, frame):
+        alert = frame.SpellActivationAlert
+        return bool(alert) and bool(alert.IsShown(alert))
+
+    # The game's own glow on an item follows the server's proc flag and ignores the cooldown: the addon
+    # hides it while the ability is on its own cooldown and gives it back afterwards (Revenge, 2026-12-03)
+    def test_games_glow_hidden_while_the_ability_is_dark(self):
+        item = self.add_item(11601)
+        self.stub.overlayed[11601] = True
+        item.RefreshOverlayGlow(item)
+        self.assertTrue(self.game_alert_shown(item))  # the usable flag says no, the proc flag yes: the game's call
+        self.usable("Revenge", True)  # may glow: the game's glow stays, none of the addon's own
+        self.assertTrue(self.game_alert_shown(item))
+        self.assertFalse(self.lit(item))
+        self.cooldown("Revenge", 0, 5)  # dark: the game's glow goes
+        self.assertFalse(self.game_alert_shown(item))
+        self.assertFalse(self.lit(item))
+        item.RefreshData(item)  # the game's refresh decides "show" again; the hook hides it again
+        self.assertFalse(self.game_alert_shown(item))
+        self.stub.Advance(5.1)  # cooldown over: the game's glow is back, still none of the addon's
+        self.assertTrue(self.game_alert_shown(item))
+        self.assertFalse(self.lit(item))
+        self.stub.overlayed[11601] = None
+        item.RefreshOverlayGlow(item)  # the proc ends: the game takes its alert away
+        self.assertFalse(self.game_alert_shown(item))
+        self.assertTrue(self.lit(item))  # usable still says yes: the addon's own glow now
+
+    # In combat the item's GetSpellID() is secret: the key read before combat serves (2026-12-03)
+    def test_item_spell_cached_while_secret_in_combat(self):
+        self.known = (11585, 11601, 20662, 402927)
+        self.setUp()
+        item = self.add_item(402927)
+        self.stub.secretItemSpells = True
+        self.usable("Victory Rush", True)
+        self.assertTrue(self.lit(item))
+        self.usable("Victory Rush", False)
+        self.assertFalse(self.lit(item))
+
+    def test_games_glow_hidden_on_cooldown_while_the_item_spell_is_secret(self):
+        item = self.add_item(11601)
+        self.stub.secretItemSpells = True
+        self.stub.overlayed[11601] = True
+        item.RefreshOverlayGlow(item)
+        self.usable("Revenge", True)
+        self.assertTrue(self.game_alert_shown(item))
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-36972-0-12292837-6572-4078BE2544", 6572)
+        self.assertFalse(self.game_alert_shown(item))
+        self.stub.Advance(5.1)
+        self.assertTrue(self.game_alert_shown(item))
+
+    def test_item_acquired_while_secret_has_no_key(self):
+        self.stub.secretItemSpells = True
+        item = self.add_item(11601)
+        self.usable("Revenge", True)
+        self.assertFalse(self.lit(item))
+        self.stub.secretItemSpells = False
+        item.RefreshData(item)  # out of combat the game refreshes: the key is read and kept
+        self.assertTrue(self.lit(item))
+
+    def test_item_reset_forgets_the_cached_key(self):
+        item = self.add_item(11601)
+        self.usable("Revenge", True)
+        self.assertTrue(self.lit(item))
+        item.ResetCooldownData(item)  # the item is released: a plain nil spell
+        item.RefreshOverlayGlow(item)
+        self.assertFalse(self.lit(item))
+        self.stub.secretItemSpells = True
+        self.usable("Revenge", False)
+        self.usable("Revenge", True)
+        self.assertFalse(self.lit(item))  # nothing cached: a secret nil stays unknown
+
+    def test_games_glow_hidden_by_a_cast_while_the_ability_was_dark(self):
+        # the usable flag says no, the game's flag yes, the player casts: the state stays off, the item is
+        # redrawn anyway and the game's glow goes for the cooldown
+        item = self.add_item(11601)
+        self.stub.overlayed[11601] = True
+        item.RefreshOverlayGlow(item)
+        self.assertTrue(self.game_alert_shown(item))
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-11601-000197DD84", 11601)
+        self.assertFalse(self.game_alert_shown(item))
+        self.stub.Advance(5.1)
+        self.assertTrue(self.game_alert_shown(item))
+
+    def test_games_glow_hidden_after_a_cast(self):
+        item = self.add_item(11601)
+        self.usable("Revenge", True)
+        self.stub.overlayed[11601] = True
+        item.RefreshOverlayGlow(item)
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-11601-000197DD84", 11601)
+        self.assertFalse(self.game_alert_shown(item))
+        self.stub.Advance(5.1)
+        self.assertTrue(self.game_alert_shown(item))
+
+    def test_games_glow_on_an_untracked_item_is_left_alone(self):
+        item = self.add_item(772)  # Rend
+        self.stub.overlayed[772] = True
+        item.RefreshOverlayGlow(item)
+        self.cooldown("Revenge", 0, 5)
+        self.assertTrue(self.game_alert_shown(item))
+
+    def test_games_glow_on_an_action_button_is_left_alone(self):
+        self.put_spell(1, 11601)
+        self.stub.overlayed[11601] = True
+        self.button(1).UpdateSpellAlert(self.button(1))
+        self.assertTrue(self.game_alert_shown(self.button(1)))
+        self.cooldown("Revenge", 0, 5)
+        self.assertTrue(self.game_alert_shown(self.button(1)))
+
     def test_games_refresh_leaves_our_glow(self):
         item = self.add_item(11585)
         self.usable("Overpower", True)
@@ -524,6 +636,115 @@ class Cooldown(Base):
         self.cooldown("Overpower", 0, 5)
         self.slash("status")
         self.assertIn("on cooldown", "\n".join(self.stub.printed.values()))
+
+    # In combat the numbers are hidden; the GCD-filtered duration object still says whether a cooldown
+    # other than the global one runs (Revenge glowing through its 5 s cooldown, 2026-12-03)
+    def test_hidden_timings_use_the_filtered_duration(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        secret = self.stub.Secret
+        self.cooldown("Revenge", secret("start"), secret("duration"), True, secret("gcd"), False)
+        self.assertFalse(self.glowing(1))
+        self.cooldown("Revenge", secret("start"), secret("duration"), True, secret("gcd"), True)  # GCD only
+        self.assertTrue(self.glowing(1))
+        # the duration object wins over a stale isOnGCD flag
+        self.cooldown("Revenge", secret("start"), secret("duration"), True, True, False)
+        self.assertFalse(self.glowing(1))
+
+    def test_hidden_cooldown_ends_without_an_event(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        secret = self.stub.Secret
+        self.cooldown("Revenge", secret("start"), secret("duration"), True, secret("gcd"), False)
+        self.assertFalse(self.glowing(1))
+        self.stub.Advance(1)
+        self.assertFalse(self.glowing(1))
+        self.set_cooldown("Revenge", 0, 0, False)  # the cooldown ran out; no event announces it
+        self.stub.Advance(0.3)
+        self.assertTrue(self.glowing(1))
+
+    def test_unreadable_flags_keep_the_last_answer(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        secret = self.stub.Secret
+        # the flags are read on the cooldown event only: set outside it they change nothing
+        self.set_cooldown("Revenge", secret("start"), secret("duration"), True, False, secret("zero"))
+        self.stub.Fire("PLAYER_TARGET_CHANGED")
+        self.assertTrue(self.glowing(1))
+        self.stub.Fire("SPELL_UPDATE_COOLDOWN")
+        self.assertFalse(self.glowing(1))
+        # a flag going stale between events does not bring the glow back
+        self.set_cooldown("Revenge", secret("start"), secret("duration"), True, True, secret("zero"))
+        self.stub.Fire("PLAYER_TARGET_CHANGED")
+        self.assertFalse(self.glowing(1))
+        # the cooldown is reported inactive: back on
+        self.set_cooldown("Revenge", secret("start"), secret("duration"), False, False, secret("zero"))
+        self.stub.Fire("PLAYER_TARGET_CHANGED")
+        self.assertTrue(self.glowing(1))
+
+    def test_cd_command_reports_hidden_fields_without_reading_them(self):
+        secret = self.stub.Secret
+        self.cooldown("Revenge", secret("start"), secret("duration"), True, secret("gcd"), False)
+        self.slash("cd")
+        out = "\n".join(self.stub.printed.values())
+        self.assertIn("Revenge", out)
+        self.assertIn("startTime hidden", out)
+        self.assertIn("isOnGCD hidden", out)
+        self.assertIn("without GCD IsZero false", out)
+        self.assertIn("cooldown=true", out)
+
+    # The cast itself starts the ability's own cooldown (def.cooldown), whatever the cooldown API says:
+    # the condition met again right after a Revenge must not light it (user 2026-12-03)
+    def test_cast_keeps_the_glow_off_for_the_own_cooldown(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        self.assertTrue(self.glowing(1))
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-11601-000197DD84", 11601)
+        self.assertFalse(self.glowing(1))
+        self.usable("Revenge", True)  # blocked again 2 s later: still on cooldown
+        self.stub.Advance(2)
+        self.assertFalse(self.glowing(1))
+        self.stub.Advance(3.1)  # the timer, no event needed
+        self.assertTrue(self.glowing(1))
+
+    def test_cast_spell_id_comes_from_the_cast_guid_when_hidden(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-11601-000197DD84", self.stub.Secret("spell"))
+        self.assertFalse(self.glowing(1))
+        self.stub.Advance(5.1)
+        self.assertTrue(self.glowing(1))
+        # a lower rank's ID in the GUID counts too; an unrelated spell does not
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-6572-000197DD85", self.stub.Secret("spell"))
+        self.assertFalse(self.glowing(1))
+        self.stub.Advance(5.1)
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-772-000197DD86", self.stub.Secret("spell"))
+        self.assertTrue(self.glowing(1))
+
+    def test_cast_with_everything_hidden_changes_nothing(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", self.stub.Secret("guid"), self.stub.Secret("spell"))
+        self.assertTrue(self.glowing(1))
+
+    def test_execute_has_no_own_cooldown(self):
+        self.put_spell(1, 20662)
+        self.usable("Execute", True)
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-20662-000197DD84", 20662)
+        self.assertTrue(self.glowing(1))
+
+    def test_status_names_the_cast(self):
+        self.stub.Fire("UNIT_SPELLCAST_SUCCEEDED", "player", "Cast-3-4479-0-7-11601-000197DD84", 11601)
+        self.stub.Advance(1)
+        self.slash("status")
+        self.assertIn("cast 1.0s ago", "\n".join(self.stub.printed.values()))
+
+    def test_cooldown_is_read_by_spell_id(self):
+        self.put_spell(1, 11601)
+        self.usable("Revenge", True)
+        self.assertEqual(self.ns.tracked[2].spellID, 11601)
+        self.cooldown("Revenge", 0, 5)
+        self.assertFalse(self.glowing(1))
 
 
 class Warlock(Base):

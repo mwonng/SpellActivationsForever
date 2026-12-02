@@ -174,6 +174,8 @@ SlashCmdList.SPELLACTIVATIONSFOREVER = function(msg)
         print("SpellActivationsForever: every tracked ability glows for a moment")
     elseif cmd == "status" then
         ns.Status()
+    elseif cmd == "cd" then
+        ns.CooldownDump()
     elseif cmd == "on" or cmd == "off" then
         local found
         for _, def in ipairs(ns.tracked) do
@@ -189,6 +191,6 @@ SlashCmdList.SPELLACTIVATIONSFOREVER = function(msg)
             print("SpellActivationsForever: unknown ability '" .. arg .. "'; see /saf status")
         end
     else
-        print("SpellActivationsForever: /saf  |  mode usable|events|both  |  on|off <ability>  |  nopower  |  test  |  status  |  debug")
+        print("SpellActivationsForever: /saf  |  mode usable|events|both  |  on|off <ability>  |  nopower  |  test  |  status  |  cd  |  debug")
     end
 end

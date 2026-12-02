@@ -32,6 +32,12 @@ local function Debug(...)
     if db and db.debug then print("|cff7fd5ffSAF|r", ...) end
 end
 
+local function Describe(v)
+    if v == nil then return "none" end
+    if issecretvalue(v) then return "hidden" end
+    return tostring(v)
+end
+
 ---------------------------------------------------------------------------
 -- Spell resolution
 ---------------------------------------------------------------------------
@@ -40,13 +46,15 @@ local function SpellName(id)
     if GetSpellInfo then return (GetSpellInfo(id)) end
 end
 
+-- The known spell's ID (the highest rank listed first wins), true when only the name is known, else false
 local function SpellKnown(def)
     for _, id in ipairs(def.ids) do
-        if IsPlayerSpell and IsPlayerSpell(id) then return true end
+        if IsPlayerSpell and IsPlayerSpell(id) then return id end
     end
     -- the IDs may differ in this client: a lookup by name finds the spell when it is in the spell book
     if C_Spell and C_Spell.GetSpellInfo then
-        return C_Spell.GetSpellInfo(def.localName) ~= nil
+        local info = C_Spell.GetSpellInfo(def.localName)
+        if info then return Plain(info.spellID) or true end
     end
     return false
 end
@@ -62,7 +70,9 @@ local function Resolve()
             if name and name ~= "" then break end
         end
         def.localName = name or def.name
-        def.known = SpellKnown(def)
+        local id = SpellKnown(def)
+        def.known = id and true or false
+        def.spellID = type(id) == "number" and id or nil
         if def.known then
             tracked[#tracked + 1] = def
             byName[def.localName] = def
@@ -89,6 +99,7 @@ local function IsActive(def)
     local s = sources[def.key]
     if not s then return false end
     if s.cooldown then return false end
+    if s.cast and s.cast > GetTime() then return false end -- the ability's own cooldown, counted from its cast
     local hasEvents = def.window or def.health or def.aura or def.creature
     if not def.usable then return EventsActive(s) end
     if not hasEvents then return s.usable or false end
@@ -99,17 +110,26 @@ end
 
 local RefreshButtons -- forward
 
+-- The buttons are redrawn when the glow state changes, and also when the ability's own cooldown starts or
+-- ends while the state stays off: the Cooldown Manager item's game glow is hidden and shown on that alone
+-- (a dark ability cast while the game's glow was on had kept it, nothing redrew the item: 2026-12-03)
+local onCooldown = {}  -- [key] = OnOwnCooldown at the last evaluation
+local OnOwnCooldown    -- forward (Buttons section)
 local function Evaluate(def)
     local new = IsActive(def)
-    if state[def.key] ~= new then
+    local cooling = OnOwnCooldown(def.key)
+    local changed = state[def.key] ~= new
+    if not changed and onCooldown[def.key] == cooling then return end
+    onCooldown[def.key] = cooling
+    if changed then
         state[def.key] = new
         local s = sources[def.key] or {}
         Debug(def.localName, new and "on" or "off",
             "usable=" .. tostring(s.usable), "window=" .. tostring(s.window ~= nil and s.window > GetTime()),
             "aura=" .. tostring(s.aura), "health=" .. tostring(s.health), "creature=" .. tostring(s.creature),
-            "cooldown=" .. tostring(s.cooldown))
-        RefreshButtons()
+            "cooldown=" .. tostring(s.cooldown), "cast=" .. tostring(s.cast ~= nil and s.cast > GetTime()))
     end
+    RefreshButtons()
 end
 
 local function EvaluateAll()
@@ -164,12 +184,42 @@ local function OnUnitCombat(unit, event, flagText)
     end
 end
 
-local function OnSpellCastSucceeded(unit, _, spellID)
+-- The cast GUID carries the spell ID ("Cast-3-4479-0-7-11601-000197DD84": the fifth number); it stands in
+-- when the spellID argument is hidden
+local function CastSpellID(castGUID, spellID)
     spellID = Plain(spellID)
-    if not spellID then return end
+    if spellID then return spellID end
+    castGUID = Plain(castGUID)
+    if type(castGUID) == "string" then
+        local id = castGUID:match("^Cast%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
+        return id and tonumber(id) or nil
+    end
+end
+
+local function DefForSpell(spellID)
     local name = SpellName(spellID)
     local def = name and byName[name]
-    if def and def.window then CloseWindow(def) end
+    if def then return def end
+    for _, d in ipairs(tracked) do
+        for _, id in ipairs(d.ids) do
+            if id == spellID then return d end
+        end
+    end
+end
+
+local function OnSpellCastSucceeded(unit, castGUID, spellID)
+    spellID = CastSpellID(castGUID, spellID)
+    if not spellID then return end
+    local def = DefForSpell(spellID)
+    if not def then return end
+    if def.window then CloseWindow(def) end
+    if def.cooldown then
+        local s = sources[def.key]
+        s.cast = GetTime() + def.cooldown
+        Debug(def.localName, "cast: own cooldown for", def.cooldown, "s")
+        Evaluate(def)
+        C_Timer.After(def.cooldown + 0.05, function() Evaluate(def) end)
+    end
 end
 
 local function CheckHealth()
@@ -212,11 +262,22 @@ local function CheckCreature()
 end
 
 -- No glow while the ability is on a cooldown of its own. The global cooldown does not count: its duration
--- is at most 1.5 s, and when the timings are hidden (combat) the isOnGCD flag tells it apart.
+-- is at most 1.5 s. In combat this client hides the cooldown numbers of most spells (startTime and duration
+-- are secret values); what stays readable is isActive (some cooldown runs, the global one included) and the
+-- GCD-filtered duration object of C_Spell.GetSpellCooldownDuration(spell, true), whose IsZero() tells a
+-- cooldown of the spell's own from the global one. The isOnGCD flag is reliable only inside the
+-- SPELL_UPDATE_COOLDOWN handler (ForeverAuras' finding: stale elsewhere), so it is the last resort there and
+-- is not read from the other checks. When nothing can be read the last answer stands: the first build
+-- answered "not on cooldown" then, and Revenge kept glowing through its 5 s cooldown while tanking (user
+-- 2026-12-03). With hidden numbers no timer can be set for the end, so the check is repeated every POLL
+-- seconds while such a cooldown runs.
 local GLOBAL_COOLDOWN = 1.5
-local function CooldownLeft(def)
+local POLL = 0.2
+-- Returns on (true, false, or nil when it cannot be told) and the time left when the numbers are readable
+local function CooldownState(def, fromEvent)
     if not (C_Spell and C_Spell.GetSpellCooldown) then return false end
-    local cd = C_Spell.GetSpellCooldown(def.localName)
+    local spell = def.spellID or def.localName
+    local cd = C_Spell.GetSpellCooldown(spell)
     if not cd then return false end
     local start, duration = Plain(cd.startTime), Plain(cd.duration)
     if start and duration then
@@ -224,16 +285,46 @@ local function CooldownLeft(def)
         if duration > GLOBAL_COOLDOWN and left > 0 then return true, left end
         return false
     end
-    return Plain(cd.isActive) == true and Plain(cd.isOnGCD) == false
+    local active = Plain(cd.isActive)
+    if active == false then return false end
+    if C_Spell.GetSpellCooldownDuration then
+        local d = C_Spell.GetSpellCooldownDuration(spell, true) -- the global cooldown filtered out
+        local zero = d and d.IsZero and Plain(d:IsZero())
+        if zero ~= nil then return not zero end
+    end
+    if fromEvent and active == true then
+        local gcd = Plain(cd.isOnGCD)
+        if gcd ~= nil then return not gcd end
+    end
+    return nil
 end
 
-local function CheckCooldowns()
+local CheckCooldowns
+local polling = false
+local function Poll()
+    polling = false
+    CheckCooldowns()
+end
+
+function CheckCooldowns(fromEvent)
+    local hidden = false
     for _, def in ipairs(tracked) do
         local s = sources[def.key]
-        local on, left = CooldownLeft(def)
-        if on and left and not s.cooldown then C_Timer.After(left + 0.05, CheckCooldowns) end
+        local on, left = CooldownState(def, fromEvent == true)
+        if on == nil then on = s.cooldown or false end
+        if on then
+            if left then
+                if not s.cooldown then C_Timer.After(left + 0.05, CheckCooldowns) end
+            else
+                hidden = true
+            end
+        end
         s.cooldown = on
         Evaluate(def)
+    end
+    if hidden and not polling then
+        polling = true
+        C_Timer.After(POLL, Poll)
     end
 end
 
@@ -282,12 +373,26 @@ local function SpellIDOfButton(btn)
     end
 end
 
+-- In combat a Cooldown Manager item's GetSpellID() is a secret value (the saved log of 2026-12-03 had no
+-- item line during the fight, only afterwards): the item could neither get this addon's glow (Victory Rush
+-- never lit there) nor lose the game's glow on cooldown. The key read while it was plain is kept per item
+-- and used while it is secret; a plain nil (the item reset) forgets it. Action buttons are not cached:
+-- their slot can change in combat.
+local items = {}     -- [frame] = true for Cooldown Manager items
+local itemKeys = {}  -- [item] = key from the last plain GetSpellID
 local function KeyForButton(btn)
-    local id = Plain(SpellIDOfButton(btn))
-    if not id then return end
+    local raw = SpellIDOfButton(btn)
+    local id = Plain(raw)
+    if not id then
+        if raw ~= nil and items[btn] then return itemKeys[btn] end
+        if items[btn] then itemKeys[btn] = nil end
+        return
+    end
     local name = SpellName(id)
     local def = name and byName[name]
-    return def and def.key
+    local key = def and def.key
+    if items[btn] then itemKeys[btn] = key end
+    return key
 end
 
 local function BlizzardWantsGlow(btn)
@@ -337,9 +442,40 @@ local function HideOwnAlert(item)
     end
 end
 
+-- The game's own glow on a Cooldown Manager item follows the server's proc flag (IsSpellOverlayed) and
+-- ignores the ability's cooldown: Revenge's item glowed through its 5 s cooldown while the action button,
+-- the addon's own frame, stayed dark (user 2026-12-03, screenshot). While a tracked ability is on its own
+-- cooldown (the cooldown API or its cast, not the condition sources: those are the game's call there) the
+-- addon hides the game's alert frame on the item (item.SpellActivationAlert), and shows it again when the
+-- cooldown is over, since the manager, still counting it active, will not. Hide/Show on that frame writes
+-- nothing on the item; the taint rule above is about the manager's tables. Action buttons are left alone:
+-- the game's glow there was never seen in this client, and the bars broke on far less.
+local suppressed = {}  -- [item] = the game's alert frame the addon hid
+function OnOwnCooldown(key)
+    local s = key and sources[key]
+    return s ~= nil and (s.cooldown == true or (s.cast ~= nil and s.cast > GetTime()))
+end
+
+local function KeepGameGlowOff(btn, dark)
+    local alert = btn.SpellActivationAlert
+    -- (2026-12-03, second build) whatever the game's reason for the alert: IsSpellOverlayed(GetSpellID())
+    -- is this addon's guess at how the item decides, and the first build, which asked it, left the glow on
+    if dark then
+        if alert and not suppressed[btn] and alert:IsShown() then
+            alert:Hide()
+            suppressed[btn] = alert
+        end
+    elseif suppressed[btn] then
+        local hidden = suppressed[btn]
+        suppressed[btn] = nil
+        if alert == hidden then alert:Show() end
+    end
+end
+
 local function UpdateButton(btn)
     local key = KeyForButton(btn)
     local want = key and state[key] or false
+    if items[btn] and key then pcall(KeepGameGlowOff, btn, OnOwnCooldown(key)) end
     if want and BlizzardWantsGlow(btn) then want = false end -- the game's own glow is already there
     if want then
         glowing[btn] = key
@@ -362,6 +498,7 @@ local function Register(btn)
     end
     if btn.RefreshOverlayGlow then
         -- Cooldown Manager items: the game refreshes the glow on data refresh and when the item changes spell
+        items[btn] = true
         hooksecurefunc(btn, "RefreshOverlayGlow", UpdateButton)
     end
 end
@@ -415,22 +552,21 @@ local function Setup()
     -- the game shows and hides its own glow on these without going through the buttons' UpdateSpellAlert
     pcall(f.RegisterEvent, f, "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW")
     pcall(f.RegisterEvent, f, "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE")
-    local wantUsable, wantCombat, wantHealth, wantAura, wantCreature = false, false, false, false, false
+    local wantUsable, wantCombat, wantHealth, wantAura, wantCreature, wantCast = false, false, false, false, false, false
     for _, def in ipairs(tracked) do
         wantUsable = wantUsable or def.usable or false
         wantCombat = wantCombat or def.window ~= nil
         wantHealth = wantHealth or def.health ~= nil
         wantAura = wantAura or def.aura ~= nil
         wantCreature = wantCreature or def.creature ~= nil
+        wantCast = wantCast or def.cooldown ~= nil
     end
     if wantUsable then
         f:RegisterEvent("SPELL_UPDATE_USABLE")
         f:RegisterEvent("PLAYER_TARGET_CHANGED")
     end
-    if wantCombat then
-        f:RegisterUnitEvent("UNIT_COMBAT", "player", "target")
-        f:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
-    end
+    if wantCombat then f:RegisterUnitEvent("UNIT_COMBAT", "player", "target") end
+    if wantCombat or wantCast then f:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player") end
     if wantHealth or wantCreature then
         f:RegisterUnitEvent("UNIT_HEALTH", "target")
         f:RegisterEvent("PLAYER_TARGET_CHANGED")
@@ -460,6 +596,7 @@ f:SetScript("OnEvent", function(self, event, ...)
         for k, v in pairs(DEFAULTS) do
             if db[k] == nil then db[k] = type(v) == "table" and {} or v end
         end
+        db.log = nil -- the diagnostic log of 2026-12-03 (0.3.1 dev), no longer written
         ns.db = db
         self:RegisterEvent("PLAYER_LOGIN")
     elseif event == "PLAYER_LOGIN" then
@@ -481,7 +618,7 @@ f:SetScript("OnEvent", function(self, event, ...)
         CheckHealth()
         CheckCreature()
     elseif event == "SPELL_UPDATE_COOLDOWN" then
-        CheckCooldowns()
+        CheckCooldowns(true)
     elseif event == "UNIT_AURA" then
         CheckAuras()
     elseif event == "UNIT_COMBAT" then
@@ -525,8 +662,56 @@ function ns.Status()
         if def.aura then how[#how + 1] = "aura=" .. tostring(s.aura) end
         if def.creature then how[#how + 1] = "creature=" .. tostring(s.creature) end
         if s.cooldown then how[#how + 1] = "on cooldown" end
+        if s.cast and s.cast > GetTime() then how[#how + 1] = ("cast %.1fs ago"):format(def.cooldown - (s.cast - GetTime())) end
         print(("  %s%s: %s (%s)"):format(def.localName, Enabled(def) and "" or " [off]",
             state[def.key] and "|cff40ff40glowing|r" or "dark", table.concat(how, ", ")))
+    end
+end
+
+-- "/saf cd": what the client hands out for each tracked ability's cooldown right now, and what the addon
+-- made of it. Hidden (secret) fields are reported as "hidden", never read. For the Revenge-glows-on-cooldown
+-- report (2026-12-03), to be run in combat while the cooldown runs.
+function ns.CooldownDump()
+    local say = function(...) print("|cff7fd5ffSAF cd|r", ...) end
+    local inCombat = InCombatLockdown and InCombatLockdown() or false
+    say("combat:", tostring(inCombat), "time:", ("%.1f"):format(GetTime()))
+    if #tracked == 0 then say("no tracked abilities") end
+    for _, def in ipairs(tracked) do
+        local spell = def.spellID or def.localName
+        local s = sources[def.key] or {}
+        local restricted = C_Secrets and C_Secrets.ShouldSpellCooldownBeSecret
+            and C_Secrets.ShouldSpellCooldownBeSecret(def.spellID or 0)
+        say(def.localName, "id:", tostring(def.spellID), "restricted:", Describe(restricted),
+            "addon: cooldown=" .. tostring(s.cooldown), "cast=" .. tostring(s.cast ~= nil and s.cast > GetTime()),
+            "usable=" .. tostring(s.usable), state[def.key] and "glowing" or "dark")
+        -- by ID (what the addon asks) and by name (what versions before 0.3.1 asked), to compare the two
+        local keys = def.spellID and { def.spellID, def.localName } or { def.localName }
+        for _, key in ipairs(keys) do
+            local cd = C_Spell and C_Spell.GetSpellCooldown and C_Spell.GetSpellCooldown(key)
+            if not cd then
+                say("  GetSpellCooldown(" .. tostring(key) .. "): none")
+            else
+                local left = "n/a"
+                if not issecretvalue(cd.startTime) and not issecretvalue(cd.duration)
+                    and type(cd.startTime) == "number" and type(cd.duration) == "number" then
+                    left = ("%.1f"):format(cd.startTime + cd.duration - GetTime())
+                end
+                say("  GetSpellCooldown(" .. tostring(key) .. "): isActive", Describe(cd.isActive), "isEnabled", Describe(cd.isEnabled),
+                    "isOnGCD", Describe(cd.isOnGCD), "startTime", Describe(cd.startTime), "duration", Describe(cd.duration), "left", left)
+            end
+        end
+        if C_Spell and C_Spell.GetSpellCooldownDuration then
+            local filtered = C_Spell.GetSpellCooldownDuration(spell, true)
+            local unfiltered = C_Spell.GetSpellCooldownDuration(spell, false)
+            say("  duration object: without GCD IsZero", filtered and filtered.IsZero and Describe(filtered:IsZero()) or "none",
+                "with GCD IsZero", unfiltered and unfiltered.IsZero and Describe(unfiltered:IsZero()) or "none")
+        else
+            say("  duration object: no C_Spell.GetSpellCooldownDuration")
+        end
+        if C_Spell and C_Spell.IsSpellUsable then
+            local usable, noPower = C_Spell.IsSpellUsable(spell)
+            say("  IsSpellUsable:", Describe(usable), "insufficient power:", Describe(noPower))
+        end
     end
 end
 

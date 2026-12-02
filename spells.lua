@@ -11,32 +11,36 @@
 --   health   { below = 0.2 }: glows while the target's health is below the fraction
 --   aura     spell ID of a buff on the player that makes the ability glow (e.g. Shadow Trance)
 --   creature { "Undead", "Demon" }: glows while the target is one of these creature types
+--   cooldown seconds of the ability's own cooldown (Classic values): after the player casts it
+--            (UNIT_SPELLCAST_SUCCEEDED) the glow stays off that long, whatever the cooldown API says. In
+--            combat this client hides the cooldown numbers, and the flags did not stop Revenge from glowing
+--            through its cooldown (user 2026-12-03); the cast is the one signal the addon can trust.
 local _, ns = ...
 
 ns.SPELLS = {
     WARRIOR = {
-        { key = "Overpower", name = "Overpower", ids = { 11585, 11584, 7887, 7384 }, usable = true,
+        { key = "Overpower", name = "Overpower", ids = { 11585, 11584, 7887, 7384 }, usable = true, cooldown = 5,
           window = { unit = "target", events = { DODGE = true }, duration = 5 } },
-        { key = "Revenge", name = "Revenge", ids = { 11601, 11600, 7379, 6574, 6572 }, usable = true,
+        { key = "Revenge", name = "Revenge", ids = { 11601, 11600, 7379, 6574, 6572 }, usable = true, cooldown = 5,
           window = { unit = "player", events = { DODGE = true, PARRY = true, BLOCK = true }, duration = 5 } },
         { key = "Execute", name = "Execute", ids = { 20662, 20661, 20660, 20658, 5308 }, usable = true,
           health = { below = 0.2 } },
-        { key = "VictoryRush", name = "Victory Rush", ids = { 402927 }, usable = true },
+        { key = "VictoryRush", name = "Victory Rush", ids = { 402927 }, usable = true, cooldown = 30 },
     },
     ROGUE = {
-        { key = "Riposte", name = "Riposte", ids = { 14251 }, usable = true,
+        { key = "Riposte", name = "Riposte", ids = { 14251 }, usable = true, cooldown = 6,
           window = { unit = "player", events = { PARRY = true }, duration = 5 } },
     },
     HUNTER = {
-        { key = "Counterattack", name = "Counterattack", ids = { 20910, 20909, 19306 }, usable = true,
+        { key = "Counterattack", name = "Counterattack", ids = { 20910, 20909, 19306 }, usable = true, cooldown = 5,
           window = { unit = "player", events = { PARRY = true }, duration = 5 } },
-        { key = "MongooseBite", name = "Mongoose Bite", ids = { 14271, 14270, 14269, 1495 }, usable = true,
+        { key = "MongooseBite", name = "Mongoose Bite", ids = { 14271, 14270, 14269, 1495 }, usable = true, cooldown = 5,
           window = { unit = "player", events = { DODGE = true }, duration = 5 } },
     },
     PALADIN = {
-        { key = "Exorcism", name = "Exorcism", ids = { 10314, 10313, 10312, 5615, 5614, 879 },
+        { key = "Exorcism", name = "Exorcism", ids = { 10314, 10313, 10312, 5615, 5614, 879 }, cooldown = 15,
           creature = { "Undead", "Demon" } },
-        { key = "HammerOfWrath", name = "Hammer of Wrath", ids = { 24275, 24274, 24239 }, usable = true,
+        { key = "HammerOfWrath", name = "Hammer of Wrath", ids = { 24275, 24274, 24239 }, usable = true, cooldown = 6,
           health = { below = 0.2 } },
     },
     WARLOCK = {

@@ -150,14 +150,20 @@ end
 -- Action buttons and the spell alert manager
 ---------------------------------------------------------------------------
 ActionButtonSpellAlertManager = {}
+-- Like the game's: ShowAlert parents an alert frame to the button as btn.SpellActivationAlert and shows it,
+-- HideAlert hides it and takes it away; a second ShowAlert while active does nothing
 function ActionButtonSpellAlertManager:ShowAlert(btn, skipBirth)
     if stub.alerts[btn] then return end
     stub.alerts[btn] = true
+    btn.SpellActivationAlert = CreateFrame("Frame", nil, btn)
+    btn.SpellActivationAlert:Show()
     stub.alertCalls[#stub.alertCalls + 1] = { "show", btn, skipBirth and true or false, stub.inGameCode or false }
 end
 function ActionButtonSpellAlertManager:HideAlert(btn)
     if not stub.alerts[btn] then return end
     stub.alerts[btn] = nil
+    btn.SpellActivationAlert:Hide()
+    btn.SpellActivationAlert = nil
     stub.alertCalls[#stub.alertCalls + 1] = { "hide", btn, false, stub.inGameCode or false }
 end
 function ActionButtonSpellAlertManager:HasAlert(btn) return stub.alerts[btn] == true end
@@ -214,11 +220,15 @@ end
 -- pool, OnAcquireItemFrame runs per acquire, SetCooldownID -> OnCooldownIDSet -> RefreshOverlayGlow decides
 -- the game's own glow from IsSpellOverlayed (RefreshData does the same). Items expose the spell as GetSpellID.
 local ItemMixin = {}
-function ItemMixin:GetSpellID() return self.spellID end
+-- stub.secretItemSpells = true: in combat the item's spell ID is a secret value (seen 2026-12-03)
+function ItemMixin:GetSpellID()
+    if self.spellID and stub.secretItemSpells then return stub.Secret("itemSpell") end
+    return self.spellID
+end
 function ItemMixin:RefreshOverlayGlow(desiredShowStateFromEvent)
     local needShow = desiredShowStateFromEvent
     if needShow == nil then
-        local id = self:GetSpellID()
+        local id = self.spellID -- the game's secure code reads the plain value, secret or not for addons
         needShow = id and C_SpellActivationOverlay.IsSpellOverlayed(id) or false
     end
     stub.inGameCode = true -- the game's own (secure) call: allowed on items, unlike the addon's
@@ -309,10 +319,26 @@ C_Spell = {
         if not u then return false, false end
         return u[1], u[2]
     end,
-    GetSpellCooldown = function(name)
-        local cd = stub.cooldowns[name]
+    GetSpellCooldown = function(spell)
+        local cd = stub.cooldowns[type(spell) == "number" and stub.names[spell] or spell]
         return { startTime = cd and cd[1] or 0, duration = cd and cd[2] or 0, isEnabled = true,
                  isActive = cd and cd[3], isOnGCD = cd and cd[4] }
+    end,
+    -- The GCD-filtered duration object: IsZero() is the entry's 5th field when given (may be a Secret);
+    -- otherwise it follows readable numbers, and is a Secret when they are hidden
+    GetSpellCooldownDuration = function(spell, filtered)
+        local cd = stub.cooldowns[type(spell) == "number" and stub.names[spell] or spell]
+        local zero
+        if cd and cd[5] ~= nil then
+            zero = cd[5]
+        elseif cd and (issecretvalue(cd[1]) or issecretvalue(cd[2])) then
+            zero = stub.Secret("zero")
+        elseif cd then
+            zero = not (cd[2] > (filtered and 1.5 or 0) and cd[1] + cd[2] > stub.time)
+        else
+            zero = true
+        end
+        return { IsZero = function() return zero end }
     end,
 }
 function IsPlayerSpell(id) return stub.known[id] == true end

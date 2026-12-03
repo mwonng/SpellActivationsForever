@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.1 — 2026-12-03
+
+- An ability stays dark through its own cooldown in combat as well: the client hides the cooldown
+  numbers there, so the addon now also counts the cast itself (Overpower, Revenge, Counterattack and
+  Mongoose Bite 5 s, Riposte and Hammer of Wrath 6 s, Exorcism 15 s, Victory Rush 30 s) and reads the
+  cooldown through the duration object, keeping the last answer while the fields are hidden.
+- On the Cooldown Manager icons the game's own glow is hidden while that cooldown runs and shown again
+  afterwards, so Revenge no longer glows at 4 s left.
+- Victory Rush lights on the Cooldown Manager icons too: the item's spell is remembered from outside
+  combat, where the game still tells it.
+- `/saf cd` prints the raw cooldown fields of every tracked ability, for reports.
+
 ## 0.3.0 — 2026-11-25
 
 - Action bars no longer break (bars disappearing, missing tooltips, wrong cooldowns): the glow on action
